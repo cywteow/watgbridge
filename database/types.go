@@ -42,6 +42,12 @@ type ChatEphemeralSettings struct {
 	EphemeralTimer uint32
 }
 
+type LoginQRMessage struct {
+	BotID     int64 `gorm:"primaryKey;autoIncrement:false"`
+	OwnerID   int64 `gorm:"primaryKey;autoIncrement:false"`
+	MessageID int64
+}
+
 func AutoMigrate() error {
 	db := state.State.Database
 	return db.AutoMigrate(
@@ -49,5 +55,6 @@ func AutoMigrate() error {
 		&ChatThreadPair{},
 		&ContactName{},
 		&ChatEphemeralSettings{},
+		&LoginQRMessage{},
 	)
 }

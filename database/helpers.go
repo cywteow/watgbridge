@@ -193,6 +193,18 @@ func ChatThreadSetPinnedMsgId(waChatId string, tgChatId int64, pinnedMsgId int64
 	return res.Error
 }
 
+func LoginQRMessageGet(botID, ownerID int64) (int64, error) {
+	var message LoginQRMessage
+	result := state.State.Database.Where("bot_id = ? AND owner_id = ?", botID, ownerID).Find(&message)
+	return message.MessageID, result.Error
+}
+
+func LoginQRMessageSet(botID, ownerID, messageID int64) error {
+	return state.State.Database.Save(&LoginQRMessage{
+		BotID: botID, OwnerID: ownerID, MessageID: messageID,
+	}).Error
+}
+
 func ChatThreadDropPairByTg(tgChatId, tgThreadId int64) error {
 
 	db := state.State.Database

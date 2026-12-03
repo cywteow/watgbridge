@@ -3,11 +3,14 @@ package whatsapp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"os"
+	"strings"
 	"sync"
 
+	"watgbridge/database"
 	"watgbridge/state"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
@@ -128,11 +131,23 @@ func NewWhatsAppClient() error {
 }
 
 var (
-	waContainer *sqlstore.Container
-	waClientLog waLog.Logger
-	waLogger    *zap.Logger
-	reloginMu   sync.Mutex
+	waContainer  *sqlstore.Container
+	waClientLog  waLog.Logger
+	waLogger     *zap.Logger
+	reloginMu    sync.Mutex
+	qrMessageMu  sync.Mutex
+	qrMessageIDs = make(map[qrMessageKey]qrMessage)
 )
+
+type qrMessageKey struct {
+	botID   int64
+	ownerID int64
+}
+
+type qrMessage struct {
+	id        int64
+	persisted bool
+}
 
 // Relogin discards the logged-out session, creates a fresh device and
 // client, and sends a new QR code to the owner for authentication.
@@ -194,13 +209,7 @@ func loginWithQR(client *whatsmeow.Client, logger *zap.Logger) error {
 								&gotgbot.SendMessageOpts{},
 							)
 						} else {
-							state.State.TelegramBot.SendPhoto(
-								ownerID,
-								gotgbot.InputFileByReader("qrcode.png", bytes.NewReader(qrCodePNG)),
-								&gotgbot.SendPhotoOpts{
-									Caption: "Scan the above QR code to login to WhatsApp.",
-								},
-							)
+							sendLoginQRCode(state.State.TelegramBot, ownerID, qrCodePNG, logger)
 						}
 					}
 				}
@@ -213,4 +222,77 @@ func loginWithQR(client *whatsmeow.Client, logger *zap.Logger) error {
 		}
 	}
 	return nil
+}
+
+func sendLoginQRCode(bot *gotgbot.Bot, ownerID int64, qrCodePNG []byte, logger *zap.Logger) {
+	qrMessageMu.Lock()
+	defer qrMessageMu.Unlock()
+
+	key := qrMessageKey{botID: bot.Id, ownerID: ownerID}
+	message, cached := qrMessageIDs[key]
+	if !cached {
+		messageID, err := database.LoginQRMessageGet(bot.Id, ownerID)
+		if err != nil {
+			logger.Error("failed to load WhatsApp login QR message ID",
+				zap.Int64("owner_id", ownerID), zap.Error(err))
+			return
+		}
+		message = qrMessage{id: messageID, persisted: true}
+	}
+
+	media := gotgbot.InputMediaPhoto{
+		Media:   gotgbot.InputFileByReader("qrcode.png", bytes.NewReader(qrCodePNG)),
+		Caption: "Scan the above QR code to login to WhatsApp.",
+	}
+	if message.id != 0 {
+		if !message.persisted {
+			if err := database.LoginQRMessageSet(bot.Id, ownerID, message.id); err != nil {
+				logger.Error("failed to save WhatsApp login QR message ID",
+					zap.Int64("owner_id", ownerID), zap.Int64("message_id", message.id), zap.Error(err))
+			} else {
+				message.persisted = true
+				qrMessageIDs[key] = message
+			}
+		}
+		_, _, err := bot.EditMessageMedia(media, &gotgbot.EditMessageMediaOpts{
+			ChatId:    ownerID,
+			MessageId: message.id,
+		})
+		if err == nil {
+			return
+		}
+		logger.Warn("failed to update WhatsApp login QR code in Telegram",
+			zap.Int64("owner_id", ownerID),
+			zap.Int64("message_id", message.id),
+			zap.Error(err),
+		)
+		var telegramErr *gotgbot.TelegramError
+		if !errors.As(err, &telegramErr) || telegramErr.Code != 400 ||
+			!strings.Contains(strings.ToLower(telegramErr.Description), "message to edit not found") {
+			return
+		}
+		media.Media = gotgbot.InputFileByReader("qrcode.png", bytes.NewReader(qrCodePNG))
+	}
+
+	sent, err := bot.SendPhoto(ownerID, media.Media, &gotgbot.SendPhotoOpts{Caption: media.Caption})
+	if err != nil {
+		logger.Error("failed to send WhatsApp login QR code to Telegram",
+			zap.Int64("owner_id", ownerID),
+			zap.Error(err),
+		)
+		return
+	}
+	if sent == nil || sent.MessageId == 0 {
+		logger.Error("Telegram returned no WhatsApp login QR message ID", zap.Int64("owner_id", ownerID))
+		return
+	}
+	message = qrMessage{id: sent.MessageId}
+	qrMessageIDs[key] = message
+	if err := database.LoginQRMessageSet(bot.Id, ownerID, message.id); err != nil {
+		logger.Error("failed to save WhatsApp login QR message ID",
+			zap.Int64("owner_id", ownerID), zap.Int64("message_id", message.id), zap.Error(err))
+		return
+	}
+	message.persisted = true
+	qrMessageIDs[key] = message
 }
